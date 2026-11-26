@@ -1,0 +1,25 @@
+.env
+.env.*
+!.env.example
+
+# Python Cache & Virtual Environments
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+.venv/
+env/
+
+# Local Question Banks, Archives & Temporary PDFs
+data/
+*.pdf
+*.png
+*.jpg
+*.jpeg
+
+# Streamlit & IDE configs
+.streamlit/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
