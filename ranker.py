@@ -23,11 +23,48 @@ STOP_PREFIXES = re.compile(
 
 CO_TAG_PATTERN = re.compile(r"^CO[-\s]*\d+$", re.IGNORECASE)
 
+_DIFF_PAIR_RE = re.compile(
+    r"(?:difference(?:s)?\s+between|differentiate\s+between|compare\s+and\s+contrast|compare|distinguish\s+between)\s+"
+    r"([a-zA-Z0-9\s\-/()+]+?)\s+(?:and|vs\.?|versus)\s+([a-zA-Z0-9\s\-/()+]+?)(?:[?.!,;:]|\s+with|\s+in\b|$)",
+    re.IGNORECASE,
+)
+_VS_PAIR_RE = re.compile(
+    r"\b([a-zA-Z0-9\s\-/()+]{3,40}?)\s+(?:vs\.?|versus)\s+([a-zA-Z0-9\s\-/()+]{3,40}?)(?:[?.!,;:]|\s+in\b|$)",
+    re.IGNORECASE,
+)
+
 
 def _normalize_stem(text: str) -> str:
     cleaned = STOP_PREFIXES.sub("", text.strip())
     cleaned = re.sub(r"[^a-zA-Z0-9\s]", " ", cleaned.lower())
     return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _extract_comparison_pairs(texts: list[str], llm_pairs: list[str] | None = None) -> list[str]:
+    """Combines LLM-detected comparison pairs with regex extraction from question wordings."""
+    seen: set[str] = set()
+    pairs: list[str] = []
+
+    def _add_pair(raw_pair: str):
+        cleaned = re.sub(r"\s+", " ", raw_pair).strip(" .,:;-")
+        norm = cleaned.lower()
+        if cleaned and norm not in seen:
+            seen.add(norm)
+            pairs.append(cleaned)
+
+    for p in llm_pairs or []:
+        if " vs " in p.lower() or " vs. " in p.lower():
+            _add_pair(p)
+
+    for t in texts:
+        for rx in (_DIFF_PAIR_RE, _VS_PAIR_RE):
+            for m in rx.finditer(t):
+                left = re.sub(r"\s+", " ", m.group(1)).strip(" .,:;-")
+                right = re.sub(r"\s+", " ", m.group(2)).strip(" .,:;-")
+                if 2 <= len(left) <= 45 and 2 <= len(right) <= 45 and left.lower() != right.lower():
+                    _add_pair(f"{left} vs. {right}")
+
+    return pairs
 
 
 def _local_fuzzy_cluster(flat_questions: list[dict]) -> list[dict]:
@@ -44,11 +81,14 @@ def _local_fuzzy_cluster(flat_questions: list[dict]) -> list[dict]:
         if matched:
             matched["question_ids"].append(item["id"])
         else:
+            pairs = _extract_comparison_pairs([item["question_text"]])
             clusters.append(
                 {
                     "canonical_question": item["question_text"],
                     "unit_or_topic": item["unit_or_topic"],
                     "short_answer": None,
+                    "is_comparison": bool(pairs),
+                    "comparison_pairs": pairs,
                     "question_ids": [item["id"]],
                     "_stem": stem,
                 }
@@ -63,8 +103,8 @@ def rank_pyq_bank(
 ) -> tuple[dict, str, str, str]:
     """
     Deduplicates papers, semantically clusters equivalent questions across years,
-    normalizes CO tags, completes 1-mark objective answers, and builds
-    both a Full Audit Study Guide and a Clean NotebookLM Study Guide.
+    normalizes CO tags, completes 1-mark objective answers, flags X vs. Y comparison pairs,
+    and builds both a Full Audit Study Guide and a Clean NotebookLM Study Guide.
     Returns (ranked_payload, full_study_guide_md, clean_notebook_md, status_message).
     """
     load_dotenv(override=True)
@@ -136,7 +176,11 @@ def rank_pyq_bank(
             "(e.g., 'VM stands for _____.' -> 'What does VM stand for?'), AND populate 'short_answer' with the exact concise answer "
             "(e.g., 'Virtual Machine', 'False', 'Service Level Agreement (SLA)'). Leave 'short_answer' null for multi-mark subjective questions.\n"
             "5. TOPIC NORMALIZATION: NEVER output course outcome codes like 'CO1', 'CO2', 'CO-3', 'CO7', or 'Unknown' as "
-            "'unit_or_topic'. Always replace them with a clean, descriptive syllabus topic name.\n\n"
+            "'unit_or_topic'. Always replace them with a clean, descriptive syllabus topic name.\n"
+            "6. COMPARISON & DIFFERENCE PAIRS: Whenever a multi-mark subjective cluster explicitly asks to compare/differentiate "
+            "two concepts OR combines two contrasting sub-topics in the same cluster (e.g., 'Hardware Virtualization vs. Software Virtualization', "
+            "'Public Cloud vs. Private Cloud', 'List vs. Tuple', 'TCP vs. UDP'), set 'is_comparison': true and populate 'comparison_pairs' "
+            "with clean 'X vs. Y' strings. Otherwise set 'is_comparison': false and 'comparison_pairs': [].\n\n"
             f"QUESTIONS JSON:\n{json.dumps(compact_items, ensure_ascii=False)}"
         )
 
@@ -188,11 +232,17 @@ def rank_pyq_bank(
         if CO_TAG_PATTERN.match(topic) or topic.lower() == "unknown":
             topic = "General Syllabus Topic"
         ans = (cl.get("short_answer") or "").strip() or None
+        member_texts = [id_lookup[qid]["question_text"] for qid in valid_ids] + [cl["canonical_question"]]
+        pairs = _extract_comparison_pairs(member_texts, cl.get("comparison_pairs", []))
+        is_comp = bool(cl.get("is_comparison")) or bool(pairs)
+
         final_clusters.append(
             {
                 "canonical_question": cl["canonical_question"].strip(),
                 "unit_or_topic": topic,
                 "short_answer": ans,
+                "is_comparison": is_comp,
+                "comparison_pairs": pairs,
                 "question_ids": valid_ids,
             }
         )
@@ -202,11 +252,14 @@ def rank_pyq_bank(
             topic = item["unit_or_topic"].strip() or "General"
             if CO_TAG_PATTERN.match(topic) or topic.lower() == "unknown":
                 topic = "General Syllabus Topic"
+            pairs = _extract_comparison_pairs([item["question_text"]])
             final_clusters.append(
                 {
                     "canonical_question": item["question_text"],
                     "unit_or_topic": topic,
                     "short_answer": None,
+                    "is_comparison": bool(pairs),
+                    "comparison_pairs": pairs,
                     "question_ids": [qid],
                 }
             )
@@ -221,12 +274,15 @@ def rank_pyq_bank(
         max_marks = max(marks_list) if marks_list else 0
         has_diagram = any(m.get("has_diagram") for m in members)
         is_objective_only = bool(marks_list) and max_marks <= 1
+        is_comparison = (not is_objective_only) and bool(cl.get("is_comparison") or cl.get("comparison_pairs"))
 
         ranked_items.append(
             {
                 "canonical_question": cl["canonical_question"],
                 "unit_or_topic": cl["unit_or_topic"],
                 "short_answer": cl["short_answer"],
+                "is_comparison": is_comparison,
+                "comparison_pairs": cl.get("comparison_pairs", []) if not is_objective_only else [],
                 "repeat_count": repeat_count,
                 "total_appearances": len(members),
                 "total_marks": total_marks,
@@ -290,6 +346,7 @@ def build_study_guide_markdown(payload: dict, clean_for_notebook: bool = False) 
 
     all_q = payload["ranked_questions"]
     subj_q = [q for q in all_q if not q.get("is_objective_only")]
+    comp_q = [q for q in subj_q if q.get("is_comparison")]
     obj_q = [q for q in all_q if q.get("is_objective_only")]
 
     def _render_group(heading: str, items: list[dict], compact: bool = False):
@@ -309,6 +366,10 @@ def build_study_guide_markdown(payload: dict, clean_for_notebook: bool = False) 
                 f"**({item['repeat_count']}x{marks_tag}{diag_tag})**{ans_tag}"
             )
             lines.append(f"- **Topic:** {item['unit_or_topic']}")
+
+            if item.get("comparison_pairs"):
+                pairs_str = " | ".join(f"**{p}**" for p in item["comparison_pairs"])
+                lines.append(f"- **Comparison Pair(s):** {pairs_str}")
 
             if not clean_for_notebook:
                 lines.append(f"- **Appeared In:** {', '.join(item['papers'])}")
@@ -342,6 +403,11 @@ def build_study_guide_markdown(payload: dict, clean_for_notebook: bool = False) 
         "Tier 3: Single-Appearance Subjective Questions (Asked 1 Time)",
         [q for q in subj_q if q["repeat_count"] == 1],
         compact=clean_for_notebook,
+    )
+    _render_group(
+        "Comparison & Difference Pairs (X vs. Y — Ranked by Frequency)",
+        comp_q,
+        compact=False,
     )
     _render_group(
         "Quick-Fire 1-Mark Objective Bank (MCQs, Fill-in-the-Blanks & True/False)",

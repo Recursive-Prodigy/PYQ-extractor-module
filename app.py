@@ -38,6 +38,7 @@ st.markdown(
 
 st.title("PYQ Extractor & Priority Study Guide Pipeline")
 
+
 @st.cache_data(show_spinner=False)
 def render_document_pages(file_path: str, mtime: float) -> list[bytes]:
     """Caches high-res page renders so zooming/switching pages is instant."""
@@ -519,7 +520,7 @@ with tab_rank:
     st.subheader("Semantic Frequency Sorter & Study Guide Generator")
     st.caption(
         "Deduplicates PDFs, merges differently worded versions of the same question across years, "
-        "normalizes CO tags into topics, and separates 4M–10M subjective questions from 1-mark objectives with answer keys."
+        "normalizes CO tags into topics, flags X vs. Y comparison pairs, and separates 4M–10M subjective questions from 1-mark objectives with answer keys."
     )
 
     source_choices = (
@@ -595,14 +596,16 @@ with tab_rank:
         st.success(res["status"])
 
         subj_count = sum(1 for x in payload["ranked_questions"] if not x.get("is_objective_only"))
+        comp_count = sum(1 for x in payload["ranked_questions"] if x.get("is_comparison"))
         obj_count = sum(1 for x in payload["ranked_questions"] if x.get("is_objective_only"))
 
-        m1, m2, m3, m4, m5 = st.columns(5)
+        m1, m2, m3, m4, m5, m6 = st.columns(6)
         m1.metric("Unique Papers", payload["unique_papers_analyzed"])
         m2.metric("Dupes Filtered", payload["duplicate_papers_filtered"])
         m3.metric("Raw Questions", payload["total_raw_questions"])
         m4.metric("Subjective Topics", subj_count)
-        m5.metric("1-Mark Objectives", obj_count)
+        m5.metric("Comparison Pairs", comp_count)
+        m6.metric("1-Mark Objectives", obj_count)
 
         safe_subj = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in payload["subject"])
         dl1, dl2 = st.columns(2)
@@ -633,14 +636,16 @@ with tab_rank:
                 "1. Spend the bulk of the episode breaking down Tier 1 High-Frequency Subjective Questions first, followed by Tier 2, giving deeper architectural explanations and clear comparisons for 8M/10M topics.\n"
                 "2. Whenever a topic has `[Diagram Required]`, walk Eric through the block diagram or architecture flow step-by-step verbally so he can visualize and draw it in the exam.\n"
                 "3. Explicitly call out the twists and sub-questions listed under 'Exam Variations' so Eric doesn't miss any past-paper angle.\n"
-                "4. Briefly summarize Tier 3 single-appearance topics, then close the episode by quizzing Eric with a fast-paced rapid-fire Q&A drill of the top 1-Mark Objectives (using the `[Ans: ...]` tags)."
+                "4. Walk through the dedicated 'Comparison & Difference Pairs (X vs. Y)' section point-by-point so Eric can write clean side-by-side difference tables.\n"
+                "5. Briefly summarize Tier 3 single-appearance topics, then close the episode by quizzing Eric with a fast-paced rapid-fire Q&A drill of the top 1-Mark Objectives (using the `[Ans: ...]` tags)."
             )
             st.code(audio_prompt, language="markdown")
 
             st.markdown("**2. Text Chat — Paste into NotebookLM Chat for Written Answers:**")
             chat_prompt = (
                 f"Using the uploaded {payload['subject']} study guide, write complete, exam-ready answers for all "
-                "Tier 1 High-Frequency Subjective Questions first, followed by Tier 2.\n"
+                "Tier 1 High-Frequency Subjective Questions first, followed by Tier 2, and a dedicated section of side-by-side "
+                "Markdown comparison tables for every item in 'Comparison & Difference Pairs (X vs. Y)'.\n"
                 "Rules:\n"
                 "1. Calibrate answer length and depth to the highest marks listed for each question (e.g., 4-5 clear bullet points for 4M/5M; structured headings, comparisons, and examples for 8M/10M).\n"
                 "2. Whenever a question has `[Diagram Required]`, draw a clean ASCII block diagram or architecture flow alongside the explanation.\n"
@@ -654,6 +659,7 @@ with tab_rank:
                 "Tier 1: High-Frequency Subjective (3+)",
                 "Tier 2: Repeated Subjective (2x)",
                 "Tier 3: Single Subjective (1x)",
+                "Comparison & Difference Pairs (X vs. Y)",
                 "1-Mark Objective Bank",
                 "All Topics",
             ],
@@ -667,6 +673,8 @@ with tab_rank:
             items = [x for x in items if not x.get("is_objective_only") and x["repeat_count"] == 2]
         elif tier_filter.startswith("Tier 3"):
             items = [x for x in items if not x.get("is_objective_only") and x["repeat_count"] == 1]
+        elif tier_filter.startswith("Comparison"):
+            items = [x for x in items if x.get("is_comparison")]
         elif tier_filter.startswith("1-Mark"):
             items = [x for x in items if x.get("is_objective_only")]
 
@@ -678,12 +686,15 @@ with tab_rank:
                 else ""
             )
             diag_str = " | 📊 Diagram" if item["has_diagram"] else ""
+            comp_str = " | ⚖️ Compare" if item.get("is_comparison") else ""
             ans_str = f" → [Ans: {item['short_answer']}]" if item.get("short_answer") else ""
             badge = "🔥" if item["repeat_count"] >= 3 else ("⭐" if item["repeat_count"] == 2 else "•")
-            title = f"{badge} #{idx} [{item['repeat_count']}x{marks_str}{diag_str}] {item['canonical_question']}{ans_str}"
+            title = f"{badge} #{idx} [{item['repeat_count']}x{marks_str}{diag_str}{comp_str}] {item['canonical_question']}{ans_str}"
 
             with st.expander(title, expanded=(item["repeat_count"] >= 3 and idx <= 5)):
                 st.markdown(f"**Topic:** `{item['unit_or_topic']}`")
+                if item.get("comparison_pairs"):
+                    st.info("⚖️ **Comparison Pair(s):** " + " • ".join(item["comparison_pairs"]))
                 if item.get("short_answer"):
                     st.markdown(f"**Quick Answer:** `{item['short_answer']}`")
                 st.markdown(f"**Appeared In:** {', '.join(item['papers'])}")

@@ -1,6 +1,7 @@
 from pydantic import BaseModel, Field
 from typing import List, Optional
 
+
 class ExtractedQuestion(BaseModel):
     question_no: str = Field(description="Question number and sub-part, e.g., 'Q.1 (a)' or 'Q.7 b)'")
     unit_or_topic: str = Field(description="Inferred syllabus unit or core topic name")
@@ -17,7 +18,7 @@ class PaperExtraction(BaseModel):
     questions: list[ExtractedQuestion] = Field(description="All extracted questions in logical exam order")
 
 
-# --- NEW: Ranker & Semantic Clustering Schemas ---
+# --- Ranker & Semantic Clustering Schemas ---
 
 class QuestionClusterAssignment(BaseModel):
     canonical_question: str = Field(
@@ -29,6 +30,14 @@ class QuestionClusterAssignment(BaseModel):
     short_answer: str | None = Field(
         default=None,
         description="For 1-mark objectives (MCQs, True/False, Fill-in-the-Blanks, abbreviations), provide the exact concise answer (e.g., 'False', 'Virtual Machine', 'Service Level Agreement'). Leave null for multi-mark subjective questions."
+    )
+    is_comparison: bool = Field(
+        default=False,
+        description="True if this subjective cluster asks to compare/differentiate two concepts OR groups two contrasting sub-topics together (e.g., Hardware vs. Software Virtualization, Public vs. Private Cloud, List vs. Tuple)."
+    )
+    comparison_pairs: list[str] = Field(
+        default_factory=list,
+        description="Explicit 'X vs. Y' pair labels whenever is_comparison is True (e.g., ['Hardware Virtualization vs. Software Virtualization']). Empty list otherwise."
     )
     question_ids: list[int] = Field(
         description="List of integer IDs from the input list that ask the exact same core concept"
